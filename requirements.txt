@@ -1,0 +1,4 @@
+# This file was edited with the assistance of an AI model and requires human review from the contributor.
+datalab-api~=0.6
+openpyxl
+pyyaml
