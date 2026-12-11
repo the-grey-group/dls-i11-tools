@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<!-- This file was edited with the assistance of an AI model and requires human review from the contributor. -->
+<!-- Template for scripts/crate_dashboard.py, which embeds a beamtime's data in place of the DATA marker below. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Beamtime RO-Crate dashboard</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --panel: #ffffff; --ink: #1d1d1f; --muted: #6b6b70; --line: #e2e2e0;
+    --accent: #2f5d8a;
+    --file: #2e7d4f; --log: #2f6fb0; --config: #a86b00; --estimate: #7a4fa8; --missing: #b3261e;
+    --warn-bg: #fff4e5; --warn-line: #f0c27a; --ok-bg: #eef7f0; --ok-line: #9fd2ae; --info-bg: #eef3f9; --info-line: #a9c3df;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
+  header { display: flex; align-items: center; gap: 16px; padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 17px; margin: 0; font-weight: 600; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  header .spacer { flex: 1; }
+  header label.button { border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; cursor: pointer; background: var(--bg); font-size: 13px; }
+  header input[type=file] { display: none; }
+  main { display: grid; grid-template-columns: 320px 1fr; height: calc(100vh - 57px); }
+  nav { border-right: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+  nav input { margin: 10px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; font: inherit; }
+  #tree { overflow: auto; padding: 0 6px 20px; flex: 1; }
+  .node { display: flex; align-items: center; gap: 6px; padding: 3px 6px; border-radius: 5px; cursor: pointer; white-space: nowrap; }
+  .node:hover { background: #f0f0ee; }
+  .node.sel { background: #e3ecf6; }
+  .node .tw { width: 12px; color: var(--muted); font-size: 10px; flex: none; }
+  .node .lab { overflow: hidden; text-overflow: ellipsis; }
+  .node .badge { margin-left: auto; color: var(--muted); font-size: 12px; }
+  .kids { margin-left: 14px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; display: inline-block; }
+  section#detail { overflow: auto; padding: 18px 24px 40px; min-width: 0; }
+  h2 { font-size: 18px; margin: 0 0 4px; font-weight: 600; }
+  h3 { font-size: 14px; margin: 22px 0 8px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .meta { color: var(--muted); margin-bottom: 12px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+  .card .n { font-size: 22px; font-weight: 600; }
+  .card .l { color: var(--muted); font-size: 12px; }
+  .check { border: 1px solid; border-radius: 8px; padding: 8px 12px; margin: 6px 0; }
+  .check b { display: block; }
+  .check.warn { background: var(--warn-bg); border-color: var(--warn-line); }
+  .check.ok { background: var(--ok-bg); border-color: var(--ok-line); }
+  .check.info { background: var(--info-bg); border-color: var(--info-line); }
+  table { border-collapse: collapse; width: 100%; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; font-size: 12px; color: var(--muted); background: #fafaf8; }
+  tr:last-child td { border-bottom: 0; }
+  td.note { color: var(--muted); font-size: 12.5px; }
+  .chip { display: inline-block; font-size: 11.5px; font-weight: 600; padding: 1px 7px; border-radius: 10px; color: #fff; white-space: nowrap; }
+  .chip.file { background: var(--file); } .chip.log { background: var(--log); } .chip.config { background: var(--config); }
+  .chip.estimate { background: var(--estimate); } .chip.missing { background: var(--missing); }
+  .bar { display: flex; height: 14px; border-radius: 4px; overflow: hidden; background: #eee; min-width: 160px; }
+  .bar span { display: block; height: 100%; }
+  .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); margin: 6px 0 10px; }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .plot { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+  .plot svg { display: block; width: 100%; height: auto; }
+  .readout { font-size: 12px; color: var(--muted); height: 16px; margin-left: 6px; }
+  .scanchips { display: flex; flex-wrap: wrap; gap: 4px; }
+  .scanchips a { font-size: 12px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 4px; cursor: pointer; background: var(--panel); text-decoration: none; color: var(--ink); }
+  .scanchips a:hover { border-color: var(--accent); }
+  .files td:first-child { white-space: nowrap; color: var(--muted); }
+  code { font: 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  details summary { cursor: pointer; color: var(--accent); margin: 4px 0; }
+  pre { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px; overflow: auto; font-size: 12px; max-height: 420px; }
+  .comment { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; font-size: 13px; }
+  .empty { color: var(--muted); padding: 30px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1 id="title">Beamtime RO-Crate dashboard</h1>
+    <div class="sub" id="subtitle"></div>
+  </div>
+  <div class="spacer"></div>
+  <label class="button" title="Open another ro-crate-metadata.json (hierarchy and crate checks only)">Open a crate…<input type="file" id="open" accept=".json,application/json,application/ld+json"></label>
+</header>
+<main>
+  <nav>
+    <input id="search" type="search" placeholder="Filter samples or scans…">
+    <div id="tree"></div>
+  </nav>
+  <section id="detail"></section>
+</main>
+<script>
+"use strict";
+const EMBEDDED = /*__DATA__*/null;
+
+const STATUS = {
+  file: "in a data file", log: "in a beamline log", config: "only in our config or the sheet",
+  estimate: "inferred or reconstructed", missing: "not recorded",
+};
+const STATUS_ORDER = ["file", "log", "config", "estimate", "missing"];
+let DATA = null, selected = null;
+
+const $ = (sel) => document.querySelector(sel);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const chip = (st) => `<span class="chip ${st}" title="${esc(STATUS[st])}">${st}</span>`;
+
+// ---------------------------------------------------------------- crate helpers
+function graphIndex(crate) {
+  const byId = new Map();
+  for (const e of crate["@graph"] || []) byId.set(e["@id"], e);
+  return byId;
+}
+const asList = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
+const refName = (byId, r) => { const e = byId.get(r && r["@id"] ? r["@id"] : r); return e ? (e.name || e.identifier || e["@id"]) : (r && r["@id"]) || String(r); };
+
+function crateChecks(crate) {
+  const byId = graphIndex(crate);
+  const root = byId.get("./") || {};
+  const desc = byId.get("ro-crate-metadata.json") || {};
+  const out = [];
+  const funders = asList(root.funder), grants = asList(root.funding);
+  if (!funders.length && !grants.length) {
+    out.push({ level: "warn", title: "No funding recorded",
+      text: "The crate has no <code>funder</code> or <code>funding</code> on its root dataset, so it doesn't say who paid for this work. Add <code>index.funding</code> to beamtime.yaml." });
+  } else {
+    const g = grants.map((r) => { const e = byId.get(r["@id"]) || {}; return `${esc(e.identifier || r["@id"])}${e.funder ? " (" + esc(refName(byId, e.funder)) + ")" : ""}`; });
+    out.push({ level: "ok", title: "Funding",
+      text: `Funders: ${funders.map((r) => esc(refName(byId, r))).join(", ") || "none listed"}` + (g.length ? `<br>Grants: ${g.join(", ")}` : "<br>No grant numbers.") });
+  }
+  if (!root.license) out.push({ level: "warn", title: "No licence", text: "The root dataset has no <code>license</code>, so reuse terms are unclear." });
+  const pub = desc.sdPublisher ? byId.get(desc.sdPublisher["@id"]) : null;
+  if (!pub) out.push({ level: "warn", title: "No publisher", text: "The metadata descriptor has no <code>sdPublisher</code>." });
+  else if (/[<>]/.test(pub.name || "") || /^#/.test(pub["@id"]))
+    out.push({ level: "warn", title: "Publisher is a placeholder", text: `<code>${esc(pub.name)}</code>: set <code>index.publisher</code> in beamtime.yaml.` });
+  if (!root.author && !root.creator)
+    out.push({ level: "info", title: "No authors", text: "No <code>author</code> or <code>creator</code>, by design: the index holds no personal data. Credit lives in datalab." });
+  return out;
+}
+
+// ---------------------------------------------------------------- model
+function modelFromEmbedded(d) {
+  return { mode: "full", title: (graphIndex(d.crate).get("./") || {}).name || d.beamtime.session, ...d };
+}
+
+function modelFromCrate(crate, fileName) {
+  const byId = graphIndex(crate);
+  const root = byId.get("./") || {};
+  const items = [], scans = {};
+  for (const r of asList(root.hasPart)) {
+    const e = byId.get(r["@id"]);
+    if (!e || !asList(e["@type"]).includes("Dataset")) continue;
+    const ids = [];
+    for (const p of asList(e.hasPart)) {
+      const f = byId.get(p["@id"]) || { "@id": p["@id"] };
+      const name = (f.name || p["@id"]).split("/").pop();
+      if (!/\.(xye|xy|nxs|h5|hdf5)$/i.test(name)) continue;
+      const key = p["@id"];
+      ids.push(key);
+      scans[key] = { scan: name, sample: e.name, kind: "", condition: "", files: { pattern: p["@id"] }, fields: [] };
+    }
+    items.push({ id: e.identifier || e["@id"], name: e.name || e["@id"], description: e.description || "", capillary: "",
+      crate_id: e["@id"], blocks: [{ id: "files", title: "Data files", kind: "", series: "", comment: "", scans: ids }] });
+  }
+  return { mode: "crate", title: root.name || fileName, crate, items, scans, patterns: {}, unindexed: [], issues: "",
+    beamtime: { session: root.identifier || "", date: root.dateCreated || "" }, generated_from: fileName };
+}
+
+// ---------------------------------------------------------------- plotting
+function decode(p) {
+  const dec = (b64, lo, hi) => {
+    const bin = atob(b64), u = new Uint16Array(bin.length / 2);
+    for (let i = 0; i < u.length; i++) u[i] = bin.charCodeAt(2 * i) | (bin.charCodeAt(2 * i + 1) << 8);
+    return Float64Array.from(u, (v) => lo + (hi - lo) * v / 65535);
+  };
+  return { x: dec(p.x, p.x0, p.x1), y: dec(p.y, p.y0, p.y1) };
+}
+
+function niceTicks(lo, hi, n = 6) {
+  const span = hi - lo || 1, step0 = span / n, mag = Math.pow(10, Math.floor(Math.log10(step0)));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= step0) || 10 * mag;
+  const out = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(10));
+  return out;
+}
+const fmt = (v) => Math.abs(v) >= 1e5 ? v.toExponential(1) : (Math.abs(v) < 10 && v !== 0 ? +v.toFixed(2) : Math.round(v)).toString();
+
+function plotSVG(series, { xlabel = "2θ (°)", ylabel = "Intensity (counts)", height = 300, yTicks = true, hover = true } = {}) {
+  const W = 900, H = height, m = { l: yTicks ? 64 : 20, r: 14, t: 10, b: 40 };
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const s of series) for (let i = 0; i < s.x.length; i++) {
+    x0 = Math.min(x0, s.x[i]); x1 = Math.max(x1, s.x[i]); y0 = Math.min(y0, s.y[i]); y1 = Math.max(y1, s.y[i]);
+  }
+  if (!isFinite(x0)) return "";
+  const pad = (y1 - y0) * 0.04 || 1; y0 -= pad; y1 += pad;
+  const X = (v) => m.l + (v - x0) / (x1 - x0 || 1) * (W - m.l - m.r);
+  const Y = (v) => H - m.b - (v - y0) / (y1 - y0 || 1) * (H - m.t - m.b);
+  let g = "";
+  for (const t of niceTicks(x0, x1, 10)) g += `<line x1="${X(t)}" x2="${X(t)}" y1="${m.t}" y2="${H - m.b}" stroke="#eee"/><text x="${X(t)}" y="${H - m.b + 15}" font-size="11" text-anchor="middle" fill="#6b6b70">${fmt(t)}</text>`;
+  if (yTicks) for (const t of niceTicks(y0, y1, 5)) g += `<line x1="${m.l}" x2="${W - m.r}" y1="${Y(t)}" y2="${Y(t)}" stroke="#eee"/><text x="${m.l - 6}" y="${Y(t) + 4}" font-size="11" text-anchor="end" fill="#6b6b70">${fmt(t)}</text>`;
+  g += `<rect x="${m.l}" y="${m.t}" width="${W - m.l - m.r}" height="${H - m.t - m.b}" fill="none" stroke="#ccc"/>`;
+  g += `<text x="${(m.l + W - m.r) / 2}" y="${H - 6}" font-size="12" text-anchor="middle" fill="#444">${esc(xlabel)}</text>`;
+  if (yTicks) g += `<text transform="translate(14 ${(m.t + H - m.b) / 2}) rotate(-90)" font-size="12" text-anchor="middle" fill="#444">${esc(ylabel)}</text>`;
+  for (const s of series) {
+    let d = "";
+    for (let i = 0; i < s.x.length; i++) d += `${i ? "L" : "M"}${X(s.x[i]).toFixed(1)},${Y(s.y[i]).toFixed(1)}`;
+    g += `<path d="${d}" fill="none" stroke="${s.color || "#2f5d8a"}" stroke-width="${s.width || 1}" stroke-linejoin="round"><title>${esc(s.label || "")}</title></path>`;
+  }
+  const id = "p" + Math.random().toString(36).slice(2);
+  if (hover) g += `<line id="${id}-x" y1="${m.t}" y2="${H - m.b}" stroke="#999" stroke-dasharray="3 3" visibility="hidden"/>`;
+  setTimeout(() => {
+    if (!hover) return;
+    const svg = document.getElementById(id), ro = document.getElementById(id + "-r"), cross = document.getElementById(id + "-x");
+    if (!svg) return;
+    const s = series[0];
+    svg.addEventListener("mousemove", (ev) => {
+      const r = svg.getBoundingClientRect(), px = (ev.clientX - r.left) / r.width * W;
+      const xv = x0 + (px - m.l) / (W - m.l - m.r) * (x1 - x0);
+      let lo = 0, hi = s.x.length - 1;
+      while (hi - lo > 1) { const mid = (lo + hi) >> 1; (s.x[mid] < xv ? lo = mid : hi = mid); }
+      const i = Math.abs(s.x[lo] - xv) < Math.abs(s.x[hi] - xv) ? lo : hi;
+      cross.setAttribute("x1", X(s.x[i])); cross.setAttribute("x2", X(s.x[i])); cross.setAttribute("visibility", "visible");
+      ro.textContent = series.length === 1 ? `2θ = ${s.x[i].toFixed(3)}°, intensity = ${Math.round(s.y[i])} (max of the bin)` : `2θ = ${s.x[i].toFixed(3)}°`;
+    });
+    svg.addEventListener("mouseleave", () => { cross.setAttribute("visibility", "hidden"); ro.textContent = ""; });
+  });
+  return `<div class="plot"><svg id="${id}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${g}</svg><div class="readout" id="${id}-r"></div></div>`;
+}
+
+// Plasma-like colour scale (dark purple -> orange), as in the in situ plugin
+function tempColour(t) {
+  const stops = [[13, 8, 135], [126, 3, 168], [204, 71, 120], [248, 149, 64]];
+  t = Math.max(0, Math.min(1, t)) * (stops.length - 1);
+  const i = Math.min(stops.length - 2, Math.floor(t)), f = t - i;
+  const c = stops[i].map((v, k) => Math.round(v + (stops[i + 1][k] - v) * f));
+  return `rgb(${c.join(",")})`;
+}
+
+// ---------------------------------------------------------------- coverage
+function coverage(scanIds) {
+  const rows = new Map();
+  for (const id of scanIds) {
+    const s = DATA.scans[id];
+    for (const f of (s && s.fields) || []) {
+      if (!rows.has(f.field)) rows.set(f.field, Object.fromEntries(STATUS_ORDER.map((k) => [k, 0])));
+      rows.get(f.field)[f.status]++;
+    }
+  }
+  return rows;
+}
+
+function coverageTable(scanIds) {
+  const rows = coverage(scanIds);
+  if (!rows.size) return `<p class="empty">No per-scan metadata: open a dashboard generated by <code>scripts/crate_dashboard.py</code> for this.</p>`;
+  let h = `<div class="legend">${STATUS_ORDER.map((k) => `<span>${chip(k)} ${esc(STATUS[k])}</span>`).join("")}</div>`;
+  h += `<table><tr><th>Metadata</th><th style="width:45%">Scans, by where it is recorded</th><th>Breakdown</th></tr>`;
+  for (const [field, c] of rows) {
+    const n = STATUS_ORDER.reduce((a, k) => a + c[k], 0);
+    const bar = STATUS_ORDER.map((k) => c[k] ? `<span style="width:${100 * c[k] / n}%;background:var(--${k})" title="${k}: ${c[k]}"></span>` : "").join("");
+    const txt = STATUS_ORDER.filter((k) => c[k]).map((k) => `${c[k]} ${k}`).join(", ");
+    h += `<tr><td>${esc(field)}</td><td><div class="bar">${bar}</div></td><td class="note">${txt}</td></tr>`;
+  }
+  return h + `</table>`;
+}
+
+// ---------------------------------------------------------------- views
+function allScanIds() { return DATA.items.flatMap((it) => it.blocks.flatMap((b) => b.scans)); }
+
+function renderOverview() {
+  const crate = DATA.crate, byId = graphIndex(crate), root = byId.get("./") || {};
+  const ids = [...new Set(allScanIds())];
+  const vt = DATA.items.flatMap((it) => it.blocks).filter((b) => b.kind === "vt");
+  const files = (crate["@graph"] || []).filter((e) => asList(e["@type"]).includes("File")).length;
+  const checks = crateChecks(crate);
+  if (DATA.mode === "full") {
+    if (!DATA.items.some((it) => /_calibration$/.test(it.id)))
+      checks.push({ level: "warn", title: "No calibration item", text: "No Si standard or empty capillary scans are configured (<code>beam.calibration</code>, <code>beam.backgrounds</code>), so the wavelength and zero error can't be traced to a measurement in this crate." });
+    if (DATA.unindexed.length)
+      checks.push({ level: "warn", title: `${DATA.unindexed.length} patterns on disk aren't in the index`, text: "Usually scans that match no sample in the sheet. Listed below." });
+    checks.push({ level: "warn", title: "Patterns are not normalised", text: "The summed patterns are raw counts. Io, count time and ring current are in the NeXus files but haven't been applied." });
+    checks.push({ level: "info", title: "Wavelength only in beamtime.yaml", text: `${esc(DATA.beamtime.wavelength)} Å (zero error ${esc(DATA.beamtime.zero_error)}°) comes from our configuration; the NeXus files only give the nominal energy.` });
+  }
+  let h = `<h2>${esc(DATA.title)}</h2><div class="meta">${esc(root.identifier || "")} · created ${esc(root.dateCreated || "")} · from <code>${esc(DATA.generated_from)}</code>${DATA.mode === "crate" ? " (crate only: no plots or per-scan metadata)" : ""}</div>`;
+  if (root.description) h += `<div class="comment">${esc(root.description)}</div>`;
+  h += `<h3>Contents</h3><div class="cards">
+    <div class="card"><div class="n">${DATA.items.length}</div><div class="l">items (samples${DATA.items.some((i) => /_calibration$/.test(i.id)) ? " + calibration" : ""})</div></div>
+    <div class="card"><div class="n">${ids.length}</div><div class="l">${DATA.mode === "full" ? "scans" : "data files"}</div></div>
+    ${DATA.mode === "full" ? `<div class="card"><div class="n">${vt.length}</div><div class="l">VT series</div></div>` : ""}
+    <div class="card"><div class="n">${files}</div><div class="l">files listed in the crate</div></div>
+    ${DATA.mode === "full" ? `<div class="card"><div class="n">${DATA.unindexed.length}</div><div class="l">patterns not in the index</div></div>` : ""}
+  </div>`;
+  const funding = checks.filter((c) => /fund/i.test(c.title));
+  h += `<h3>Funding</h3>${funding.map(checkBox).join("")}`;
+  h += `<h3>Checks</h3>${checks.filter((c) => !/fund/i.test(c.title)).map(checkBox).join("")}`;
+  h += `<h3>Where each piece of metadata comes from (all scans)</h3>${coverageTable(ids)}`;
+  if (DATA.unindexed.length) h += `<h3>Patterns not in the index</h3><details><summary>${DATA.unindexed.length} files</summary><pre>${esc(DATA.unindexed.join("\n"))}</pre></details>`;
+  if (DATA.issues) h += `<h3>Issues found while matching</h3><details><summary>scan_issues.md</summary><pre>${esc(DATA.issues)}</pre></details>`;
+  $("#detail").innerHTML = h;
+}
+const checkBox = (c) => `<div class="check ${c.level}"><b>${esc(c.title)}</b>${c.text}</div>`;
+
+function renderItem(item) {
+  const ids = item.blocks.flatMap((b) => b.scans);
+  const byId = graphIndex(DATA.crate), ds = byId.get(item.crate_id) || {};
+  const exts = {};
+  for (const p of asList(ds.hasPart)) { const e = (p["@id"].match(/\.([A-Za-z0-9]+)$/) || [, "other"])[1].toLowerCase(); exts[e] = (exts[e] || 0) + 1; }
+  let h = `<h2>${esc(item.name)}</h2><div class="meta"><code>${esc(item.id)}</code>${item.capillary ? " · " + esc(item.capillary) : ""} · ${ids.length} scans in ${item.blocks.length} block(s)</div>`;
+  if (item.description) h += `<div class="comment">${esc(item.description)}</div>`;
+  h += `<h3>Blocks</h3><table><tr><th>Block</th><th>Scans</th></tr>`;
+  item.blocks.forEach((b, i) => { h += `<tr><td><a href="#" data-go="block:${esc(item.id)}:${i}">${esc(b.title)}</a></td><td>${b.scans.length}</td></tr>`; });
+  h += `</table>`;
+  h += `<h3>Files in the crate for this item</h3><div class="meta">${Object.entries(exts).sort((a, b) => b[1] - a[1]).map(([e, n]) => `${n} × .${esc(e)}`).join(" · ") || "none"}</div>`;
+  h += `<h3>Where each piece of metadata comes from</h3>${coverageTable(ids)}`;
+  $("#detail").innerHTML = h;
+}
+
+function renderBlock(item, b) {
+  let h = `<h2>${esc(b.title)}</h2><div class="meta">${esc(item.name)} · ${b.scans.length} scan(s)${b.series ? " · series <code>" + esc(b.series) + "</code>" : ""}</div>`;
+  if (b.comment) h += `<div class="comment">${esc(b.comment).replace(/&lt;br&gt;/g, "<br>")}</div>`;
+  const withData = b.scans.filter((s) => DATA.patterns[s]);
+  if (withData.length > 1) {
+    const step = Math.max(1, Math.ceil(withData.length / 60));
+    const chosen = withData.filter((_, i) => i % step === 0);
+    const temps = chosen.map((s) => DATA.scans[s].temperature_K).filter((t) => t != null);
+    const tmin = Math.min(...temps), tmax = Math.max(...temps);
+    const decoded = chosen.map((s) => decode(DATA.patterns[s]));
+    const gmax = Math.max(...decoded.map((d) => Math.max(...d.y)));
+    const series = decoded.map((d, i) => {
+      const t = DATA.scans[chosen[i]].temperature_K;
+      return { x: d.x, y: d.y.map((v) => i + 6 * v / gmax), width: 0.8, label: `scan ${chosen[i]}${t != null ? `, ${t.toFixed(1)} K` : ""}`,
+        color: t != null && temps.length ? tempColour((t - tmin) / (tmax - tmin || 1)) : "#555" };
+    });
+    // back to front, so earlier patterns sit in front
+    series.reverse();
+    h += `<h3>Waterfall (${chosen.length} of ${withData.length} patterns${temps.length ? `, coloured by temperature ${tmin.toFixed(0)}–${tmax.toFixed(0)} K` : ""})</h3>`;
+    h += plotSVG(series, { height: 480, yTicks: false, ylabel: "" });
+    if (temps.length) {
+      const tx = withData.map((_, i) => i + 1), ty = withData.map((s) => DATA.scans[s].temperature_K ?? NaN);
+      const pts = tx.map((x, i) => [x, ty[i]]).filter((p) => !isNaN(p[1]));
+      h += `<h3>Temperature by experiment</h3>` + plotSVG([{ x: pts.map((p) => p[0]), y: pts.map((p) => p[1]), color: "#a86b00", width: 1.5 }], { xlabel: "Experiment number", ylabel: "Temperature (K)", height: 200, hover: false });
+    }
+  } else if (withData.length === 1) {
+    h += plotSVG([{ ...decode(DATA.patterns[withData[0]]) }]);
+  }
+  h += `<h3>Scans</h3><div class="scanchips">${b.scans.map((s) => `<a data-go="scan:${esc(s)}">${esc(DATA.scans[s] ? DATA.scans[s].scan : s)}</a>`).join("")}</div>`;
+  h += `<h3>Where each piece of metadata comes from</h3>${coverageTable(b.scans)}`;
+  $("#detail").innerHTML = h;
+}
+
+function renderScan(id) {
+  const s = DATA.scans[id];
+  if (!s) return;
+  let h = `<h2>Scan ${esc(s.scan)}</h2><div class="meta">${esc(s.sample)}${s.condition ? " · " + esc(s.condition) : ""}${s.temperature_K != null ? ` · ${s.temperature_K.toFixed(1)} K` : ""}</div>`;
+  if (DATA.patterns[id]) {
+    const p = DATA.patterns[id];
+    h += plotSVG([decode(p)]);
+    h += `<div class="meta">Shown at ${Math.round(decode(p).x.length)} points (max of each bin) from ${p.n_raw} in the file.</div>`;
+  } else {
+    h += `<p class="empty">No pattern embedded for this file${DATA.mode === "crate" ? " (crate loaded on its own)" : ""}.</p>`;
+  }
+  if (s.fields.length) {
+    h += `<h3>Metadata</h3><div class="legend">${STATUS_ORDER.map((k) => `<span>${chip(k)} ${esc(STATUS[k])}</span>`).join("")}</div>`;
+    h += `<table><tr><th>Field</th><th></th><th>Value</th><th>Recorded in</th></tr>`;
+    for (const f of s.fields) {
+      h += `<tr><td>${esc(f.field)}</td><td>${chip(f.status)}</td><td>${esc(f.value) || "—"}${f.note ? `<div class="note" style="color:var(--muted);font-size:12.5px">${esc(f.note)}</div>` : ""}</td><td class="note">${f.sources.map(esc).join("<br>") || "—"}</td></tr>`;
+    }
+    h += `</table>`;
+  }
+  const f = s.files || {};
+  const rows = [["Summed pattern", f.pattern], ["Raw NeXus (GDA)", f.nexus_raw], ["Reduced NeXus", f.nexus_reduced], ["SRS .dat", f.dat], ["Detector frames", f.detector], ...((f.snapshot || []).map((p, i) => [`Snapshot ${i + 1}`, p]))];
+  h += `<h3>Files</h3><table class="files">${rows.filter((r) => r[1] !== undefined).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${v ? `<code>${esc(v)}</code>` : `<span class="chip missing">missing</span>`}</td></tr>`).join("")}</table>`;
+  $("#detail").innerHTML = h;
+}
+
+// ---------------------------------------------------------------- tree
+function scanStatusDot(ids) {
+  // red if any scan lacks a sample source or temperature for VT; amber if any is estimated
+  let worst = "file";
+  for (const id of ids) for (const f of (DATA.scans[id] || {}).fields || []) {
+    if (!["Sample ID", "Sample temperature"].includes(f.field)) continue;
+    if (f.status === "missing") return "missing";
+    if (f.status === "estimate" && f.field === "Sample ID") worst = "estimate";
+  }
+  return worst;
+}
+
+function renderTree() {
+  const q = $("#search").value.trim().toLowerCase();
+  let h = `<div class="node ${selected === "root" ? "sel" : ""}" data-go="root"><span class="tw">●</span><span class="lab"><b>${esc(DATA.title)}</b></span></div>`;
+  for (const item of DATA.items) {
+    const ids = item.blocks.flatMap((b) => b.scans);
+    const match = !q || item.name.toLowerCase().includes(q) || item.id.toLowerCase().includes(q) || ids.some((s) => String(DATA.scans[s]?.scan || s).toLowerCase().includes(q));
+    if (!match) continue;
+    const open = q || (selected && selected.startsWith(`item:${item.id}`)) || (selected && selected.startsWith(`block:${item.id}:`)) || (selected && selected.startsWith("scan:") && ids.includes(selected.slice(5)));
+    const dot = DATA.mode === "full" ? `<span class="dot" style="background:var(--${scanStatusDot(ids)})"></span>` : "";
+    h += `<div class="node ${selected === "item:" + item.id ? "sel" : ""}" data-go="item:${esc(item.id)}"><span class="tw">${open ? "▾" : "▸"}</span>${dot}<span class="lab">${esc(item.name)}</span><span class="badge">${ids.length}</span></div>`;
+    if (!open) continue;
+    h += `<div class="kids">`;
+    item.blocks.forEach((b, i) => {
+      const key = `block:${item.id}:${i}`;
+      const bopen = q || selected === key || (selected && selected.startsWith("scan:") && b.scans.includes(selected.slice(5)));
+      const label = b.kind === "vt" ? `VT ${b.series}` : b.scans.length === 1 ? `${b.kind === "rt" ? "RT" : b.kind || "scan"} ${DATA.scans[b.scans[0]]?.scan || b.scans[0]}` : b.title;
+      h += `<div class="node ${selected === key ? "sel" : ""}" data-go="${esc(key)}"><span class="tw">${b.scans.length > 1 ? (bopen ? "▾" : "▸") : ""}</span><span class="lab">${esc(label)}</span><span class="badge">${b.scans.length > 1 ? b.scans.length : ""}</span></div>`;
+      if (b.scans.length > 1 && bopen) {
+        h += `<div class="kids">`;
+        for (const s of b.scans) {
+          const sc = DATA.scans[s];
+          if (q && !String(sc?.scan || s).toLowerCase().includes(q) && !item.name.toLowerCase().includes(q)) continue;
+          const t = sc && sc.temperature_K != null ? `${sc.temperature_K.toFixed(0)} K` : "";
+          h += `<div class="node ${selected === "scan:" + s ? "sel" : ""}" data-go="scan:${esc(s)}"><span class="tw"></span><span class="lab">${esc(sc ? sc.scan : s)}</span><span class="badge">${t}</span></div>`;
+        }
+        h += `</div>`;
+      }
+    });
+    h += `</div>`;
+  }
+  $("#tree").innerHTML = h;
+}
+
+function go(key) {
+  selected = key;
+  if (key === "root") renderOverview();
+  else if (key.startsWith("item:")) renderItem(DATA.items.find((i) => i.id === key.slice(5)));
+  else if (key.startsWith("block:")) {
+    const [, itemId, idx] = key.match(/^block:(.*):(\d+)$/);
+    const item = DATA.items.find((i) => i.id === itemId);
+    const b = item.blocks[+idx];
+    if (b.scans.length === 1) { renderScan(b.scans[0]); } else renderBlock(item, b);
+  } else if (key.startsWith("scan:")) renderScan(key.slice(5));
+  renderTree();
+  $("#detail").scrollTop = 0;
+  if (DATA.mode === "full") history.replaceState(null, "", "#" + encodeURIComponent(key));
+}
+
+document.addEventListener("click", (ev) => {
+  const el = ev.target.closest("[data-go]");
+  if (!el) return;
+  ev.preventDefault();
+  go(el.getAttribute("data-go"));
+});
+$("#search").addEventListener("input", renderTree);
+$("#open").addEventListener("change", async (ev) => {
+  const file = ev.target.files[0];
+  if (!file) return;
+  try {
+    const crate = JSON.parse(await file.text());
+    if (!Array.isArray(crate["@graph"])) throw new Error("no @graph");
+    load(modelFromCrate(crate, file.name));
+  } catch (e) {
+    alert(`Couldn't read ${file.name} as an RO-Crate: ${e.message}`);
+  }
+});
+
+function load(model) {
+  DATA = model;
+  $("#title").textContent = DATA.title;
+  $("#subtitle").textContent = DATA.mode === "full"
+    ? `${DATA.beamtime.session} · ${DATA.beamtime.date} · ${Object.keys(DATA.scans).length} scans`
+    : `Crate only: ${DATA.generated_from}`;
+  document.title = `${DATA.title} — RO-Crate dashboard`;
+  const start = DATA.mode === "full" && location.hash.length > 1 ? decodeURIComponent(location.hash.slice(1)) : "root";
+  try { go(start); } catch (e) { go("root"); }
+}
+
+if (EMBEDDED) load(modelFromEmbedded(EMBEDDED));
+else $("#detail").innerHTML = `<p class="empty">No beamtime embedded. Use “Open a crate…” to load an <code>ro-crate-metadata.json</code>.</p>`;
+</script>
+</body>
+</html>

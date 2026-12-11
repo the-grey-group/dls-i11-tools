@@ -13,16 +13,21 @@ that can each be re-run and inspected:
    (in order of preference) the RT scan logs, the GDA terminal log robot
    positions + run lists, and finally the folder name (for VT series).
    Temperatures are attached from the VT logs/cryostream. Writes `scans.csv`.
-3. `upload`: create (or reuse) items in each datalab, a beamtime-wide
+3. `index`: write `ro-crate-metadata.json` (an RO-Crate in the ELN file
+   format) into the beamtime folder, mapping every sample to its scans, VT
+   series, temperatures and raw files, ready to go back into the archive.
+4. `upload`: create (or reuse) items in each datalab, a beamtime-wide
    collection per datalab and a calibration item holding the Si standard and
-   empty capillary backgrounds. Dry run unless `--execute` is given.
-4. `topas`: write a background-only TOPAS input per scan using the Si
+   empty capillary backgrounds, attaching the scans listed in the index.
+   Dry run unless `--execute` is given.
+5. `topas`: write a background-only TOPAS input per scan using the Si
    calibration and the matching empty capillary, optionally running it.
 
 Example:
 
     python scripts/ingest_beamtime.py cy41066-5/beamtime.yaml samples
     python scripts/ingest_beamtime.py cy41066-5/beamtime.yaml scans
+    python scripts/ingest_beamtime.py cy41066-5/beamtime.yaml index
     python scripts/ingest_beamtime.py cy41066-5/beamtime.yaml upload --only-prefix grey
     python scripts/ingest_beamtime.py cy41066-5/beamtime.yaml upload --only-prefix grey --execute
 
@@ -30,6 +35,7 @@ Example:
 
 from __future__ import annotations
 
+import datetime as dt
 import csv
 import fnmatch
 import hashlib
@@ -104,8 +110,31 @@ def ok(msg: str) -> None:
 
 
 def norm_id(value) -> str:
-    """Normalise a capillary/sample ID for matching (case and whitespace insensitive)."""
-    return "" if value is None else str(value).strip().upper()
+    """Normalise a capillary/sample ID for matching.
+
+    Case, whitespace and zero padding insensitive: `vt1`, `VT01` and `VT001` all match.
+
+    """
+    if value is None:
+        return ""
+    return re.sub(r"(?<=[A-Z])0+(?=\d)", "", str(value).strip().upper())
+
+
+def resolve_id(value: str, known_ids: dict[str, str]) -> tuple[str, str]:
+    """Map a logged sample ID onto a sheet ID: `(sheet ID, suffix)`.
+
+    Run lists often re-label a capillary for a repeat or follow-up measurement
+    (`VT43_after`, `VT37_2nd`, `RG92r`). If the ID isn't in the sheet but starts
+    with one that is, the scan belongs to that sample and the suffix is returned
+    so it can be noted. Unknown IDs come back unchanged with no suffix.
+
+    """
+    if not value or norm_id(value) in known_ids:
+        return known_ids.get(norm_id(value), value), ""
+    m = re.match(r"^([A-Za-z]+\d+)(?:[_\- ](\w+)|([A-Za-z]\w*))$", value.strip())
+    if m and norm_id(m.group(1)) in known_ids:
+        return known_ids[norm_id(m.group(1))], m.group(2) or m.group(3)
+    return value, ""
 
 
 def clean(value) -> str:
@@ -165,10 +194,16 @@ class Beamtime:
     acknowledgement: str
     celsius_logs: list[str] = field(default_factory=list)
     topas: dict = field(default_factory=dict)
+    index: dict = field(default_factory=dict)
+    scan_time_s: float | None = None
 
     @property
     def processing_dir(self) -> Path:
         return self.root / "processing"
+
+    @property
+    def index_file(self) -> Path:
+        return self.root / "ro-crate-metadata.json"
 
 
 def _as_list(value) -> list[str]:
@@ -290,6 +325,8 @@ def read_beamtime_yaml(beamtime_yaml_path: Path) -> Beamtime:
         ),
         celsius_logs=data.get("temperature_logs_celsius") or [],
         topas=data.get("topas") or {},
+        index=data.get("index") or {},
+        scan_time_s=float(beam["scan_time_s"]) if beam.get("scan_time_s") else None,
     )
 
 
@@ -405,6 +442,14 @@ def read_samples_excel(
             capillary_id = get("capillary_id")
             if not capillary_id:
                 continue
+            if m := re.match(r"^(\S+)\s*\((.*)\)$", capillary_id):
+                # e.g. "VT43 (priority 1)": the ID column is meant to be fixed
+                issue(
+                    f"{sheet.title}!{row_num}",
+                    f"Capillary ID {capillary_id!r} has a note in it; using {m.group(1)!r}",
+                    "check",
+                )
+                capillary_id = m.group(1)
             if capillary_id.upper().endswith("XXX"):
                 # Placeholder row marking the start of a PI group block
                 pi_group = get("group")
@@ -1045,11 +1090,21 @@ def collect_scans(beamtime: Beamtime, samples: list[dict]) -> list[dict]:
 
             gda_entry = gda.get(scan, {})
             gda_id = positions.get(gda_entry.get("position")) if gda_entry else None
+            if gda_id:
+                gda_id = resolve_id(gda_id, known_ids)[0]
+            # A VT log names its run (`VT43_300_100_500.log`), and so its sample, even
+            # when the scans were written into another sample's folder.
+            t_log = temperatures.get(scan, {}).get("T_log", "")
+            t_log_match = re.match(r"^([A-Za-z]+\d+)", t_log)
+            t_log_sample = known_ids.get(norm_id(t_log_match.group(1))) if t_log_match else None
 
             if scan in rt_log:
                 log = rt_log[scan]
+                log_id, suffix = resolve_id(log["sample_id"], known_ids)
+                if suffix:
+                    entry["notes"] = f"logged as {log['sample_id']}"
                 entry.update(
-                    sample_id=entry["sample_id"] or log["sample_id"],
+                    sample_id=entry["sample_id"] or log_id,
                     matched_by=entry["matched_by"] or f"log:{log['log']}",
                     kind="rt",
                     condition=log["description"],
@@ -1058,13 +1113,23 @@ def collect_scans(beamtime: Beamtime, samples: list[dict]) -> list[dict]:
                     scan_time_s=log["scan_time_s"],
                     position=log["position"],
                 )
-                if gda_id and norm_id(gda_id) != norm_id(log["sample_id"]):
+                if gda_id and norm_id(gda_id) != norm_id(log_id):
                     entry["notes"] = f"GDA robot position suggests {gda_id}"
                     issue(
                         f"scan {scan}",
-                        f"{log['log']} says {log['sample_id']} but the GDA robot position says {gda_id}",
+                        f"{log['log']} says {log_id} but the GDA robot position says {gda_id}",
                         "check",
                     )
+            elif t_log_sample and not entry["sample_id"]:
+                entry.update(sample_id=t_log_sample, matched_by=f"vt-log:{t_log}")
+                if gda_id:  # robot position known: take timing from GDA, as for other scans
+                    entry.update(
+                        timestamp=gda_entry["timestamp"],
+                        spos=gda_entry["spos"],
+                        position=gda_entry["position"],
+                    )
+                if gda_id and norm_id(gda_id) != norm_id(t_log_sample):
+                    entry["notes"] = f"GDA robot position suggests {gda_id}"
             elif gda_id:
                 entry.update(
                     sample_id=gda_id,
@@ -1080,7 +1145,13 @@ def collect_scans(beamtime: Beamtime, samples: list[dict]) -> list[dict]:
                 t = temperatures[scan]
                 entry.update(
                     kind="vt",
-                    series=folder_name or t["T_log"],
+                    # Name the series after its folder, unless the log says the run
+                    # belongs to another sample than the folder does.
+                    series=(
+                        Path(t_log).stem
+                        if t_log_sample and folder_sample != t_log_sample
+                        else folder_name or Path(t_log).stem
+                    ),
                     T_start=t["T_start"],
                     T_end=t["T_end"],
                     T_avg=t["T_avg"],
@@ -1090,6 +1161,7 @@ def collect_scans(beamtime: Beamtime, samples: list[dict]) -> list[dict]:
                 )
             elif (
                 (folder_sample or folder_name)
+                and not entry["kind"]  # a run list already says what this scan was
                 and gda_entry.get("cryostream_K")
                 and gda_entry.get("cryostream_end_K")
                 and abs(gda_entry["cryostream_end_K"] - gda_entry["cryostream_K"]) > 0.5
@@ -1106,10 +1178,13 @@ def collect_scans(beamtime: Beamtime, samples: list[dict]) -> list[dict]:
                     condition=f"T ≈ {(t0 + t1) / 2:.1f} K (from GDA cryostream readback)",
                     notes="temperature from gdaterminal.log",
                 )
-            elif folder_sample and not entry["kind"]:
+            elif folder_sample and not entry["kind"] and entry["sample_id"] == folder_sample:
                 entry.update(
                     kind="vt", series=folder_name, condition="VT series (no temperature log)"
                 )
+            elif folder_sample and not entry["kind"]:
+                # Another sample's scan written into this VT folder: not part of its series
+                entry["condition"] = f"Scan written to {folder_name}/; temperature not recorded"
             elif gda_entry.get("cryostream_K") and not entry["kind"]:
                 t_k = gda_entry["cryostream_K"]
                 entry.update(
@@ -1120,6 +1195,16 @@ def collect_scans(beamtime: Beamtime, samples: list[dict]) -> list[dict]:
                 )
             if not entry["kind"]:
                 entry["kind"] = entry["role"] if entry["role"] != "sample" else "unknown"
+            if not entry["timestamp"]:
+                entry["timestamp"] = gda_entry.get("timestamp", "")
+            if beamtime.scan_time_s:
+                # The batch scripts' descriptions keep whatever scan time they were
+                # written with; `beam.scan_time_s` in the yaml records the real one.
+                seconds = f"{beamtime.scan_time_s:g}"
+                entry["scan_time_s"] = seconds
+                entry["condition"] = re.sub(
+                    r"\b\d+(?:\.\d+)? ?(?:second|sec|s)\b", f"{seconds} second", entry["condition"]
+                )
             scans.append(entry)
     return scans
 
@@ -1272,18 +1357,409 @@ def check_calibration(beamtime: Beamtime) -> dict[str, float]:
 
 
 # ---------------------------------------------------------------------------
-# Step 3: upload to datalab
+# Step 3: the index (an ELN-format RO-Crate with datalab sidecars)
+#
+# `<beamtime>/ro-crate-metadata.json` lists one item per sample (capillary),
+# plus the calibration item; nothing else. Each item is a folder
+# `<beamtime>/datalab/<item_id>/` holding a `metadata.json` sidecar in datalab's
+# own item model (as in datalab's .eln exports): the item, its files and one XRD
+# block per RT/fixed-temperature scan or VT series. The crate also lists each
+# item's raw files (.nxs, .dat, .hdf5, ISPyB snapshots), which are archived but
+# never uploaded.
+#
+# Each scan's reduced NeXus file (`processed/<scan>_reduced_mythen3.nxs`, the
+# summed pattern plus the detector frames and the scan's metadata: monitors,
+# ring current, count time, times) is one of the item's files, so it is uploaded
+# alongside the patterns but not used by any block. Turn this off with
+# `index: {include_nexus: false}`.
+#
+# The index holds no personal data and doesn't depend on consent: samples are
+# named by their capillary ID only. Sample names, owners and consent come from
+# the sheet and beamtime.yaml at upload time, which is driven by the sidecars.
+#
+# In a sidecar, files are referenced by their path in the beamtime folder (both
+# in `files[].location` and in each block's `file_ids`), as they have no server
+# IDs until uploaded.
 # ---------------------------------------------------------------------------
 
+INDEX_DIR = "datalab"
+IGNORED_FOLDERS.add(INDEX_DIR)
 
-def build_upload_plan(
-    samples: list[dict], scans: list[dict], only_prefix=None, only=None
-) -> dict[str, list[dict]]:
+
+def _iso(timestamp: str) -> str:
+    """`2026-09-09 13:02:19,390` -> `2026-09-09T13:02:19.390` (other text unchanged)."""
+    if re.match(r"^\d{4}-\d{2}-\d{2} \d", timestamp or ""):
+        return timestamp.replace(" ", "T", 1).replace(",", ".")
+    return timestamp
+
+
+def _software_version() -> str | None:
+    try:
+        return subprocess.run(
+            ["git", "describe", "--always", "--dirty"],
+            cwd=Path(__file__).parent,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+NEXUS_SUFFIX = "_reduced_mythen3.nxs"
+
+
+def nexus_for_scan(xye: Path, scan: str) -> Path | None:
+    """The reduced NeXus file a summed pattern was written alongside, if present."""
+    path = xye.parent / "processed" / f"{scan}{NEXUS_SUFFIX}"
+    return path if path.is_file() else None
+
+
+def nexus_files(beamtime: Beamtime, specs: list[dict]) -> list[Path]:
+    """The reduced NeXus files for the scans in these block specs (if enabled)."""
+    if not beamtime.index.get("include_nexus", True):
+        return []
+    out = []
+    for spec in specs:
+        for xye in spec["files"]:
+            scan = Path(xye).name.removesuffix(SUMMED_SUFFIX)
+            if (nexus := nexus_for_scan(Path(xye), scan)) is not None:
+                out.append(nexus)
+    return list(dict.fromkeys(out))
+
+
+def raw_files_for_scan(beamtime: Beamtime, xye: Path, scan: str) -> list[Path]:
+    """The raw files a summed pattern was made from, plus the ISPyB capillary snapshots."""
+    candidates = [
+        xye.parent / f"{scan}.nxs",
+        xye.parent / f"{scan}.dat",
+        xye.parent / f"mythen3_{scan}.hdf5",
+        beamtime.root / f"mythen3_{scan}.hdf5",
+    ]
+    snapshots = beamtime.root / ".ispyb" / f"{scan}_mythen_nx"
+    if snapshots.is_dir():
+        # xtal_snapshot1t.jpg etc. are thumbnails of the same image
+        candidates += [p for p in sorted(snapshots.glob("*.jpg")) if not p.stem.endswith("t")]
+    seen, out = set(), []
+    for p in candidates:
+        if p.is_file() and p.resolve() not in seen:
+            seen.add(p.resolve())
+            out.append(p)
+    return out
+
+
+def _block_id(tag: str) -> str:
+    """A stable block ID for the sidecar, e.g. "scan 1474917" -> "scan-1474917"."""
+    return re.sub(r"[^A-Za-z0-9]+", "-", tag.strip("[]")).strip("-").lower()
+
+
+def item_sidecar(
+    beamtime: Beamtime, item_id: str, name: str, description: str, specs: list[dict], extra_files
+) -> dict:
+    """A datalab item (as in datalab's .eln `metadata.json`) for these block specs."""
+
+    def location(path: Path) -> str:
+        return path.resolve().relative_to(beamtime.root.resolve()).as_posix()
+
+    files, blocks = [], {}
+    for spec in specs:
+        block_id = _block_id(spec["tag"])
+        if block_id in blocks:
+            raise ValueError(f"Two blocks with ID {block_id!r} on {item_id}")
+        blocks[block_id] = {
+            "block_id": block_id,
+            "blocktype": "xrd",
+            "item_id": item_id,
+            **spec["data"],
+            "file_ids": [location(p) for p in spec["files"]],
+            "metadata": spec.get("metadata", {}),
+        }
+        files += spec["files"]
+    files += list(extra_files)
+    return {
+        "type": "samples",
+        "item_id": item_id,
+        "name": name,
+        "date": beamtime.date,
+        "description": description,
+        "collections": [{"collection_id": beamtime.collection_id}],
+        "files": [{"name": p.name, "location": location(p)} for p in files],
+        "blocks_obj": blocks,
+        "display_order": list(blocks),
+    }
+
+
+def add_funding(crate, funding: list[dict]) -> None:
+    """Record funding on the root dataset, from `index.funding` in beamtime.yaml:
+
+        index:
+          funding:
+            - funder: "Engineering and Physical Sciences Research Council"
+              funder_id: "https://ror.org/0439y7842"   # ROR, if known
+              grant: "EP/X000000/1"                    # grant number, if any
+              name: "Grant title"                      # optional
+
+    Funders become `funder` Organizations and grants `funding` Grants (schema.org).
+    """
+    funders, grants = {}, []
+    for i, entry in enumerate(funding, 1):
+        name = (entry.get("funder") or "").strip()
+        if not name:
+            warn(f"beamtime.yaml: index.funding entry {i} has no funder; skipped")
+            continue
+        funder_id = entry.get("funder_id") or f"#funder-{re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')}"
+        if funder_id not in funders:
+            funders[funder_id] = crate.add_entity({"@id": funder_id, "@type": "Organization", "name": name})
+        if entry.get("grant"):
+            grant = str(entry["grant"]).strip()
+            grants.append(
+                crate.add_entity(
+                    {
+                        "@id": f"#grant-{re.sub(r'[^A-Za-z0-9]+', '-', grant).strip('-')}",
+                        "@type": "Grant",
+                        "identifier": grant,
+                        "funder": funders[funder_id],
+                        **({"name": entry["name"]} if entry.get("name") else {}),
+                    }
+                )
+            )
+    if funders:
+        crate.set_root(funder=list(funders.values()))
+    if grants:
+        crate.set_root(funding=grants)
+    if not funding:
+        warn("beamtime.yaml: no index.funding -> the crate won't say who funded this work")
+
+
+def build_index(beamtime: Beamtime, samples: list[dict], scans: list[dict], checksums=False):
+    """Write the sidecars and return the `eln_crate.Crate` (call `.write()` to save it)."""
+    from eln_crate import Crate
+
+    cfg = beamtime.index
+    publisher = cfg.get("publisher") or {}
+    crate = Crate(
+        beamtime.root,
+        name=f"Diamond Light Source i11 BAG {beamtime.session}",
+        publisher={
+            "@id": publisher.get("id") or publisher.get("url") or "#publisher",
+            "name": publisher.get("name") or f"i11 BAG {beamtime.session} users",
+            **({"url": publisher["url"]} if publisher.get("url") else {}),
+        },
+        software={
+            "@id": "#dls-i11-tools",
+            "name": "dls-i11-tools scripts/ingest_beamtime.py",
+            **({"version": v} if (v := _software_version()) else {}),
+        },
+        checksums=checksums,
+        identifier=beamtime.session,
+        description=(
+            f"Powder X-ray diffraction measured on beamline i11 at Diamond Light Source "
+            f"during BAG visit {beamtime.session}: one item per sample (capillary ID), plus "
+            "the Si calibration and empty capillaries. Each item's metadata.json is a "
+            f"datalab item. {beamtime.acknowledgement}"
+        ),
+        **({"dateCreated": beamtime.date} if beamtime.date else {}),
+    )
+    add_funding(crate, cfg.get("funding") or [])
+    index_dir = beamtime.root / INDEX_DIR
+    written = set()
+
+    cal_id = calibration_item_id(beamtime)
+    cal_specs = calibration_specs(beamtime)
+    if cal_specs:
+        crate.add_item(
+            index_dir / cal_id,
+            item_sidecar(
+                beamtime,
+                cal_id,
+                f"{beamtime.session} Si calibration and empty capillaries",
+                calibration_description(beamtime),
+                cal_specs,
+                [*calibration_extra_files(beamtime), *nexus_files(beamtime, cal_specs)],
+            ),
+            [
+                *{p: None for s in cal_specs for p in s["files"]},
+                *calibration_extra_files(beamtime),
+                *nexus_files(beamtime, cal_specs),
+            ],
+            name=cal_id,
+            identifier=cal_id,
+        )
+        written.add(cal_id)
+
+    # The sheet is only used for the capillary type and requested VT programme
+    # (for the block comments), never for names or people, so samples measured
+    # but missing from the sheet are indexed all the same
+    sheet = {norm_id(s["capillary_id"]): s for s in samples}
     scans_by_sample = defaultdict(list)
     for s in scans:
         if s["role"] == "sample" and s["sample_id"]:
             scans_by_sample[norm_id(s["sample_id"])].append(s)
+    for key, sample_scans in sorted(scans_by_sample.items()):
+        capillary_id = sheet.get(key, {}).get("capillary_id") or sample_scans[0]["sample_id"]
+        sample = {
+            "capillary_id": capillary_id,
+            **{
+                k: sheet.get(key, {}).get(k, "")
+                for k in ("capillary", "lower_T_K", "upper_T_K", "sweep_rate_K_min", "sweeps")
+            },
+        }
+        item_id = f"{beamtime.session}-{capillary_id}"
+        folder = index_dir / item_id
+        specs = sample_specs(beamtime, sample, sample_scans)
+        extra = []
+        for spec in specs:
+            if spec["metadata"]["kind"] == "vt":
+                log_path = folder / f"{capillary_id}_{spec['metadata']['series']}.csv"
+                write_csv(log_path, spec["scans"], SCAN_FIELDS)
+                extra.append(log_path)
+        extra += nexus_files(beamtime, specs)
+        raw = [
+            p
+            for spec in specs
+            for s in spec["scans"]
+            for p in raw_files_for_scan(beamtime, beamtime.root / s["path"], s["scan"])
+        ]
+        timestamps = sorted(_iso(s["timestamp"]) for s in sample_scans if s["timestamp"])
+        crate.add_item(
+            folder,
+            item_sidecar(
+                beamtime,
+                item_id,
+                capillary_id,
+                f"Capillary {capillary_id} measured at Diamond i11 BAG {beamtime.session}.",
+                specs,
+                extra,
+            ),
+            [*(p for spec in specs for p in spec["files"]), *extra, *raw],
+            name=capillary_id,
+            identifier=capillary_id,
+            **({"dateCreated": timestamps[0]} if timestamps else {}),
+        )
+        written.add(item_id)
 
+    # Remove the sidecars of items that are no longer in the index (only ever
+    # files this step writes: metadata.json and the VT temperature CSVs)
+    if index_dir.is_dir():
+        for folder in index_dir.iterdir():
+            if folder.name in written or not folder.is_dir():
+                continue
+            ours = [p for p in folder.iterdir() if p.name == "metadata.json" or p.suffix == ".csv"]
+            if ours and len(ours) == len(list(folder.iterdir())):
+                for p in ours:
+                    p.unlink()
+                folder.rmdir()
+                warn(f"Removed stale index item {folder.relative_to(beamtime.root)}")
+    return crate
+
+
+def load_index(beamtime: Beamtime) -> dict[str, dict]:
+    """The sidecars in the index, keyed by normalised capillary ID (or calibration item ID)."""
+    from eln_crate import read_items
+
+    if not beamtime.index_file.exists():
+        raise SystemExit(f"No index at {beamtime.index_file}: run the `index` step first")
+    items = {}
+    for node, _, sidecar in read_items(beamtime.index_file):
+        if not sidecar:
+            raise SystemExit(f"{node['@id']} has no metadata.json: re-run the `index` step")
+        items[norm_id(node["identifier"])] = sidecar
+
+    # Warn if the folder has changed since the index was written
+    on_disk = {
+        str(p.relative_to(beamtime.root))
+        for folder in [beamtime.root]
+        + [d for d in beamtime.root.iterdir() if d.is_dir() and d.name not in IGNORED_FOLDERS]
+        for p in folder.glob(f"*{SUMMED_SUFFIX}")
+    }
+    indexed = {f["location"] for s in items.values() for f in s["files"]}
+    if new := {p for p in on_disk - indexed if not any(
+        p == str(c.relative_to(beamtime.root)) for c in beamtime.backgrounds.values()
+    )}:
+        warn(f"{len(new)} scans on disk are not in the index (unmatched, or re-run `index`)")
+    if gone := {p for p in indexed if not (beamtime.root / p).exists()}:
+        warn(f"{len(gone)} files in the index are no longer on disk: re-run `index`")
+    return items
+
+
+def sidecar_specs(beamtime: Beamtime, sidecar: dict, vt_stride: int = 1) -> tuple[list, list]:
+    """The block specs and item-level files (those in no block) to upload for a sidecar."""
+    specs, in_blocks = [], set()
+    for block_id in sidecar["display_order"]:
+        block = sidecar["blocks_obj"][block_id]
+        files = [beamtime.root / loc for loc in block["file_ids"]]
+        in_blocks.update(block["file_ids"])
+        if block.get("metadata", {}).get("kind") == "vt" and vt_stride > 1:
+            kept = files[::vt_stride]
+            files = kept if files[-1] in kept else [*kept, files[-1]]
+        tag = re.search(r"\[[^\]]+\]", block["title"])
+        specs.append(
+            {
+                "tag": tag.group(0) if tag else block["title"],
+                "files": files,
+                "data": {
+                    k: block[k] for k in ("wavelength", "title", "freeform_comment") if k in block
+                },
+                "metadata": block.get("metadata", {}),
+            }
+        )
+    extra = [beamtime.root / f["location"] for f in sidecar["files"] if f["location"] not in in_blocks]
+    # With a VT stride, skip the NeXus files of the scans that aren't uploaded either
+    uploaded = {Path(p).name.removesuffix(SUMMED_SUFFIX) for s in specs for p in s["files"]}
+    extra = [
+        p
+        for p in extra
+        if not p.name.endswith(NEXUS_SUFFIX) or p.name.removesuffix(NEXUS_SUFFIX) in uploaded
+    ]
+    return specs, extra
+
+
+def sidecar_scans(sidecar: dict) -> list[dict]:
+    """The scans in a sidecar's blocks (scan number, path, kind and condition)."""
+    scans = []
+    for block_id in sidecar["display_order"]:
+        block = sidecar["blocks_obj"][block_id]
+        meta = block.get("metadata", {})
+        for loc in block["file_ids"]:
+            scans.append(
+                {
+                    "scan": Path(loc).name.removesuffix(SUMMED_SUFFIX),
+                    "path": loc,
+                    "kind": meta.get("kind", ""),
+                    "condition": meta.get("condition", ""),
+                }
+            )
+    return scans
+
+
+def cmd_index(beamtime: Beamtime, args) -> None:
+    samples, _ = load_samples(beamtime)
+    ISSUES.clear()  # problems are reported by the `samples` and `scans` steps
+    scans = collect_scans(beamtime, samples)
+    crate = build_index(beamtime, samples, scans, checksums=args.checksums)
+    out = crate.write()
+    n_items = len(crate.entities["./"]["hasPart"])
+    n_files = sum(1 for n in crate.entities.values() if n["@type"] == "File")
+    unmatched = sum(1 for s in scans if s["role"] == "sample" and not s["sample_id"])
+    ok(f"Wrote {out} and {n_items} sidecars under {beamtime.root / INDEX_DIR}/ ({n_files} files)")
+    if unmatched:
+        warn(f"{unmatched} scans matched no sample and are not indexed (see the `scans` step)")
+
+
+# ---------------------------------------------------------------------------
+# Step 4: upload to datalab
+# ---------------------------------------------------------------------------
+
+
+def build_upload_plan(
+    samples: list[dict], index: dict[str, dict], only_prefix=None, only=None
+) -> dict[str, list[dict]]:
+    """Which indexed samples go to which datalab: those with consent and a destination.
+
+    `index` is from `load_index`; each plan entry holds the sample (from the sheet)
+    and its sidecar.
+
+    """
     plan = defaultdict(list)
     for sample in samples:
         key = norm_id(sample["capillary_id"])
@@ -1291,7 +1767,7 @@ def build_upload_plan(
             continue
         if only_prefix and sample["datalab_prefix"] != only_prefix:
             continue
-        if sample["upload"] != "yes" or not scans_by_sample.get(key):
+        if sample["upload"] != "yes" or key not in index:
             continue
         blocking = [
             p
@@ -1301,7 +1777,7 @@ def build_upload_plan(
         if blocking:
             warn(f"Skipping {sample['capillary_id']}: {', '.join(blocking)}")
             continue
-        plan[sample["datalab_prefix"]].append({"sample": sample, "scans": scans_by_sample[key]})
+        plan[sample["datalab_prefix"]].append({"sample": sample, "sidecar": index[key]})
     return plan
 
 
@@ -1345,7 +1821,8 @@ def block_comment(beamtime: Beamtime, sample: dict, group: dict, calibration_ref
     scan_range = first["scan"] if first is last else f"{first['scan']}–{last['scan']}"
     lines = [
         f"Diamond Light Source i11 BAG ({beamtime.session})",
-        f"Mythen3 PSD, scan {scan_range} ({first['timestamp']})",
+        # Timestamps from the index are ISO 8601; shown with a space as they always were
+        f"Mythen3 PSD, scan {scan_range} ({first['timestamp'].replace('T', ' ', 1)})",
         f"Capillary {sample['capillary_id']}: {sample.get('capillary', '')}",
         group["title"],
         f"Wavelength: {beamtime.wavelength:.6f} Å",
@@ -1356,7 +1833,23 @@ def block_comment(beamtime: Beamtime, sample: dict, group: dict, calibration_ref
     ]
     if any(s["T_unit"] for s in group["scans"]) and group["scans"][0]["kind"] == "vt":
         lines.insert(4, "Per-scan temperatures are in the attached temperature log.")
+    elif group["scans"][0]["kind"] == "vt" and (programme := requested_programme(sample)):
+        lines.insert(4, f"No temperature log was recorded. Requested in the sample sheet: {programme}")
     return "<br>".join(lines)
+
+
+def requested_programme(sample: dict) -> str:
+    """The VT programme a sample's sheet row asked for, e.g. `300–573 K, 12 K/min, RT --> HT`."""
+    lower, upper = sample.get("lower_T_K", ""), sample.get("upper_T_K", "")
+    rate, sweeps = sample.get("sweep_rate_K_min", ""), sample.get("sweeps", "")
+    parts = []
+    if lower or upper:
+        parts.append(f"{lower or '?'}–{upper or '?'} K")
+    if rate:
+        parts.append(f"{rate} K/min" if _is_float(rate) else rate)
+    if sweeps:
+        parts.append(sweeps)
+    return ", ".join(parts)
 
 
 def _block_file_ids(block: dict) -> list[str]:
@@ -1536,41 +2029,44 @@ def get_item_or_none(client, item_id: str) -> dict | None:
         raise
 
 
-def sync_calibration(client, beamtime: Beamtime, creator_ids, group_ids=()) -> str:
-    """One item per datalab holding the Si standard and empty capillary patterns."""
-    item_id = calibration_item_id(beamtime)
-    if get_item_or_none(client, item_id) is None:
-        si = check_calibration(beamtime)
-        description = (
-            f"Instrument calibration for Diamond i11 BAG {beamtime.session}.<br>"
-            f"Wavelength used for all patterns: {beamtime.wavelength:.6f} Å, "
-            f"zero error {beamtime.zero_error_str}°.<br>"
-        )
-        if si:
-            description += (
-                "Si refinement (see attached .inp): "
-                + ", ".join(f"{k} = {v:g}" for k, v in si.items())
-                + "<br>"
-            )
+def calibration_description(beamtime: Beamtime) -> str:
+    si = check_calibration(beamtime)
+    description = (
+        f"Instrument calibration for Diamond i11 BAG {beamtime.session}.<br>"
+        f"Wavelength used for all patterns: {beamtime.wavelength:.6f} Å, "
+        f"zero error {beamtime.zero_error_str}°.<br>"
+    )
+    if si:
         description += (
-            "Empty capillaries: "
-            + ", ".join(f"{k} ({p.name})" for k, p in beamtime.backgrounds.items())
+            "Si refinement (see attached .inp): "
+            + ", ".join(f"{k} = {v:g}" for k, v in si.items())
             + "<br>"
-            + beamtime.acknowledgement
         )
+    return description + (
+        "Empty capillaries: "
+        + ", ".join(f"{k} ({p.name})" for k, p in beamtime.backgrounds.items())
+        + "<br>"
+        + beamtime.acknowledgement
+    )
+
+
+def sync_calibration(client, beamtime: Beamtime, sidecar: dict, creator_ids, group_ids=()) -> str:
+    """One item per datalab holding the Si standard and empty capillary patterns."""
+    item_id = sidecar["item_id"]
+    if get_item_or_none(client, item_id) is None:
         client.create_item(
             item_id=item_id,
             item_data={
-                "name": f"{beamtime.session} Si calibration and empty capillaries",
-                "description": description,
-                "date": beamtime.date,
+                "name": sidecar["name"],
+                "description": sidecar["description"],
+                "date": sidecar["date"],
                 "creators": _creators(sorted(creator_ids)),
             },
             collection_ids=[beamtime.collection_id],
             group_ids=sorted(group_ids) or None,
         )
         ok(f"Created calibration item {item_id}")
-    sync_item(client, item_id, calibration_specs(beamtime), calibration_extra_files(beamtime))
+    sync_item(client, item_id, *sidecar_specs(beamtime, sidecar))
     return item_id
 
 
@@ -1655,28 +2151,30 @@ def find_existing_item(
     return None
 
 
-def sample_specs(beamtime: Beamtime, sample: dict, scans: list[dict], vt_stride: int) -> list[dict]:
-    """One block per RT/fixed-temperature scan and one per VT series."""
+def sample_specs(beamtime: Beamtime, sample: dict, scans: list[dict]) -> list[dict]:
+    """One block per RT/fixed-temperature scan and one per VT series (all its scans)."""
     calibration_ref = calibration_item_id(beamtime)
     specs = []
-    for group in scan_groups(scans, vt_stride):
+    for group in scan_groups(scans):
         tag = group["tag"]
-        spec = {
-            "tag": f"[{tag}]",
-            "files": [beamtime.root / s["path"] for s in group["scans"]],
-            "data": {
-                "wavelength": beamtime.wavelength,
-                "title": f"Powder XRD: Diamond i11 {beamtime.session} [{tag}] {group['title']}",
-                "freeform_comment": block_comment(beamtime, sample, group, calibration_ref),
-            },
-        }
-        if group["scans"][0]["kind"] == "vt":
-            log_path = (
-                beamtime.out_dir / "vt_logs" / f"{sample['capillary_id']}_{group['series']}.csv"
-            )
-            write_csv(log_path, group["scans"], SCAN_FIELDS)
-            spec["extra_files"] = [log_path]
-        specs.append(spec)
+        first = group["scans"][0]
+        specs.append(
+            {
+                "tag": f"[{tag}]",
+                "files": [beamtime.root / s["path"] for s in group["scans"]],
+                "scans": group["scans"],
+                "data": {
+                    "wavelength": beamtime.wavelength,
+                    "title": f"Powder XRD: Diamond i11 {beamtime.session} [{tag}] {group['title']}",
+                    "freeform_comment": block_comment(beamtime, sample, group, calibration_ref),
+                },
+                "metadata": (
+                    {"kind": "vt", "series": group["series"], "scans": len(group["scans"])}
+                    if first["kind"] == "vt"
+                    else {"kind": first["kind"], "condition": first["condition"]}
+                ),
+            }
+        )
     return specs
 
 
@@ -1711,7 +2209,7 @@ def describe_target(entry: dict) -> str:
         return f"{RED}LOOKUP FAILED{RESET}: {entry['lookup_error']}"
     if entry.get("existing"):
         existing = entry["existing"]
-        todo = summarise_plan(existing, entry["specs"])
+        todo = summarise_plan(existing, entry["specs"], entry["extra"])
         how = existing.get("_matched_by", "")
         flag = (
             f" {YELLOW}[found by {how}]{RESET}"
@@ -1734,7 +2232,7 @@ def sync_sample(client, beamtime: Beamtime, entry: dict) -> None:
     existing = entry.get("existing")
     if existing:
         item_id = existing["item_id"]
-        if summarise_plan(existing, entry["specs"]) == "up to date":
+        if summarise_plan(existing, entry["specs"], entry["extra"]) == "up to date":
             return
         ok(f"{sample['capillary_id']}: updating existing {item_id} ({existing.get('refcode')})")
     else:
@@ -1760,7 +2258,7 @@ def sync_sample(client, beamtime: Beamtime, entry: dict) -> None:
         )
         item_id = item["item_id"]
         ok(f"{sample['capillary_id']}: created {item_id} ({item.get('refcode')})")
-    sync_item(client, item_id, entry["specs"])
+    sync_item(client, item_id, entry["specs"], entry["extra"])
 
 
 def print_plan(prefix: str, url: str, entries: list[dict], calibration: str | None) -> None:
@@ -1782,12 +2280,15 @@ def print_plan(prefix: str, url: str, entries: list[dict], calibration: str | No
 
 def cmd_upload(beamtime: Beamtime, args) -> None:
     samples, _ = load_samples(beamtime)
-    scans = collect_scans(beamtime, samples)
+    index = load_index(beamtime)
     check_calibration(beamtime)
-    plan = build_upload_plan(samples, scans, args.only_prefix, args.only)
+    calibration_sidecar = index.get(norm_id(calibration_item_id(beamtime)))
+    if calibration_sidecar is None:
+        raise SystemExit("The index has no calibration item: check `beam:` in beamtime.yaml")
+    plan = build_upload_plan(samples, index, args.only_prefix, args.only)
     for entries in plan.values():
         for e in entries:
-            e["specs"] = sample_specs(beamtime, e["sample"], e["scans"], args.vt_stride)
+            e["specs"], e["extra"] = sidecar_specs(beamtime, e["sidecar"], args.vt_stride)
             e["target_id"] = target_item_id(beamtime, e["sample"])
 
     mode = "EXECUTING" if args.execute else "dry run"
@@ -1826,9 +2327,7 @@ def cmd_upload(beamtime: Beamtime, args) -> None:
                     prefix,
                     url,
                     entries,
-                    summarise_plan(
-                        calibration, calibration_specs(beamtime), calibration_extra_files(beamtime)
-                    )
+                    summarise_plan(calibration, *sidecar_specs(beamtime, calibration_sidecar))
                     if calibration
                     else "new",
                 )
@@ -1841,7 +2340,7 @@ def cmd_upload(beamtime: Beamtime, args) -> None:
                     g for e in entries for g in split_ids(e["sample"].get("group_ids", ""))
                 }
                 ensure_collection(client, beamtime, creator_ids)
-                sync_calibration(client, beamtime, creator_ids, group_ids)
+                sync_calibration(client, beamtime, calibration_sidecar, creator_ids, group_ids)
                 for entry in entries:
                     try:
                         sync_sample(client, beamtime, entry)
@@ -1919,6 +2418,86 @@ xdd "{data}" xye_format
 """
 
 
+def insitu_zips(beamtime: Beamtime, only: list[str] | None = None) -> list[Path]:
+    """Write one zip per VT series in the layout of datalab's `insitu-xrd` block.
+
+    Each zip holds one folder (as the block expects) with `xrd/` (the series' summed patterns) and `log/temperature.csv`
+    (`scan_number,Temp,start_time,end_time`, one row per pattern in scan order). The
+    block assumes °C and pairs temperatures with patterns by row, so temperatures are
+    converted to °C and scans without a temperature are left out of the zip. The
+    times let the block plot against time: the VT log's timestamp is the end of the
+    scan, and it started `scan_time_s` earlier.
+
+    """
+    import zipfile
+
+    out_dir = beamtime.out_dir / "insitu"
+    written = []
+    wanted = {norm_id(i) for i in only or []}
+    for key, sidecar in load_index(beamtime).items():
+        if wanted and key not in wanted:
+            continue
+        locations = {f["name"]: f["location"] for f in sidecar.get("files", [])}
+        for block_id in sidecar.get("display_order", []):
+            block = sidecar["blocks_obj"][block_id]
+            meta = block.get("metadata") or {}
+            if meta.get("kind") != "vt":
+                continue
+            series = meta["series"]
+            log_name = next((n for n in locations if n.endswith(f"_{series}.csv")), None)
+            if not log_name:
+                warn(f"{sidecar['item_id']} {series}: no temperature log, so no in situ zip")
+                continue
+            with open(beamtime.root / locations[log_name]) as f:
+                temperatures = {
+                    r["scan"]: (float(r["T_avg"]), r["T_unit"], r.get("timestamp"), r.get("scan_time_s"))
+                    for r in csv.DictReader(f)
+                    if r.get("T_avg")
+                }
+            rows, members = [], []
+            for location in block["file_ids"]:
+                scan = Path(location).name.removesuffix(SUMMED_SUFFIX)
+                if scan not in temperatures:
+                    continue
+                value, unit, end, duration = temperatures[scan]
+                start = ""
+                if end and duration:
+                    end_dt = dt.datetime.fromisoformat(end)
+                    start = (end_dt - dt.timedelta(seconds=float(duration))).isoformat(sep=" ")
+                    end = end_dt.isoformat(sep=" ")
+                rows.append((scan, value - 273.15 if unit == "K" else value, start, end or ""))
+                members.append(location)
+            if not rows:
+                warn(f"{sidecar['item_id']} {series}: no scans with a temperature")
+                continue
+            skipped = len(block["file_ids"]) - len(rows)
+            if skipped:
+                warn(f"{sidecar['item_id']} {series}: {skipped} scans have no temperature; left out")
+            out = out_dir / f"{sidecar['item_id']}_{series}.zip"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+                for location in members:
+                    z.write(beamtime.root / location, f"{out.stem}/xrd/{Path(location).name}")
+                log = "scan_number,Temp,start_time,end_time\n" + "".join(
+                    f"{s},{v:.2f},{start},{end}\n" for s, v, start, end in rows
+                )
+                z.writestr(f"{out.stem}/log/temperature.csv", log)
+            written.append(out)
+            print(f"  {out.name}: {len(rows)} scans, {min(r[1] for r in rows):.1f} to "
+                  f"{max(r[1] for r in rows):.1f} °C")
+    return written
+
+
+def cmd_insitu(beamtime: Beamtime, args) -> None:
+    written = insitu_zips(beamtime, args.only)
+    if written:
+        ok(f"Wrote {len(written)} in situ zips to {written[0].parent}")
+        print(
+            "Upload one to an item and add an 'XRD insitu' block: mode 'log', XRD folder 'xrd', "
+            "time series folder 'log'"
+        )
+
+
 def cmd_topas(beamtime: Beamtime, args) -> None:
     si_inp = find_calibration_inp(beamtime)
     if not si_inp:
@@ -1931,8 +2510,7 @@ def cmd_topas(beamtime: Beamtime, args) -> None:
         return
 
     samples, _ = load_samples(beamtime)
-    scans = collect_scans(beamtime, samples)
-    plan = build_upload_plan(samples, scans, args.only_prefix, args.only)
+    plan = build_upload_plan(samples, load_index(beamtime), args.only_prefix, args.only)
     cfg = beamtime.topas
     if cfg.get("use_si_refined_wavelength", True):
         lambda_zero = {
@@ -1956,7 +2534,7 @@ def cmd_topas(beamtime: Beamtime, args) -> None:
                     f"No empty capillary for {sample['capillary_id']} ({sample.get('capillary')}), skipping"
                 )
                 continue
-            for s in entry["scans"]:
+            for s in sidecar_scans(entry["sidecar"]):
                 if s["kind"] == "vt" and not args.include_vt:
                     continue
                 folder = beamtime.out_dir / "topas" / prefix / sample["capillary_id"]
@@ -2028,6 +2606,14 @@ def main() -> None:
 
     sub.add_parser("samples", help="Parse the Excel sheet into samples.csv")
     sub.add_parser("scans", help="Match scans on disk to samples, writing scans.csv")
+    index = sub.add_parser(
+        "index",
+        help="Write ro-crate-metadata.json and datalab/<item>/metadata.json sidecars into the beamtime folder; "
+        "upload and topas read the scans from it",
+    )
+    index.add_argument(
+        "--checksums", action="store_true", help="Record the sha256 of every file (slow)"
+    )
 
     def _filters(p):
         p.add_argument("--only-prefix", help="Only process this datalab prefix")
@@ -2061,6 +2647,11 @@ def main() -> None:
         "--vt-stride", type=int, default=1, help="Only upload every Nth scan of VT series"
     )
 
+    insitu = sub.add_parser(
+        "insitu", help="Write one zip per VT series for datalab's 'XRD insitu' block"
+    )
+    insitu.add_argument("--only", nargs="+", help="Only these capillary IDs")
+
     topas = sub.add_parser("topas", help="Write (and optionally run) TOPAS inputs")
     _filters(topas)
     topas.add_argument("--run", action="store_true", help="Run TOPAS with `topas.command`")
@@ -2071,6 +2662,8 @@ def main() -> None:
     {
         "samples": cmd_samples,
         "scans": cmd_scans,
+        "index": cmd_index,
+        "insitu": cmd_insitu,
         "upload": cmd_upload,
         "topas": cmd_topas,
     }[args.command](beamtime, args)
